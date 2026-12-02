@@ -1,0 +1,823 @@
+name: Build APK
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Create project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_0'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("com.google.devtools.ksp")
+          }
+          android {
+              namespace = "com.amispied"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.amispied"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.room:room-runtime:2.6.1")
+              ksp("androidx.room:room-compiler:2.6.1")
+          }
+          EOF_0
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+              <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+              <application
+                  android:allowBackup="false"
+                  android:label="AMISPIED"
+                  android:icon="@android:drawable/ic_menu_mylocation"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".ScanService" android:exported="false" android:foregroundServiceType="location" />
+              </application>
+          </manifest>
+          EOF_1
+          mkdir -p app/src/main/java/com/amispied
+          cat > app/src/main/java/com/amispied/Db.kt <<'EOF_2'
+          package com.amispied
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import androidx.room.*
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.InputStream
+          import java.io.OutputStream
+          import java.text.SimpleDateFormat
+          import java.util.*
+          import java.util.zip.ZipEntry
+          import java.util.zip.ZipInputStream
+          import java.util.zip.ZipOutputStream
+
+          @Entity data class Profile(@PrimaryKey val id: String, val name: String, val color: Int, val created: Long)
+          @Entity data class Ident(@PrimaryKey val kid: String, val type: String, val label: String, val profileId: String)
+          @Entity(indices = [Index(value = ["identKey", "ts"], unique = true)])
+          data class Detection(@PrimaryKey(autoGenerate = true) val id: Long = 0, val identKey: String, val profileId: String,
+                               val ts: Long, val rssi: Int, val lat: Double?, val lon: Double?, val extra: String)
+          @Entity(indices = [Index(value = ["ts"], unique = true)])
+          data class TrackPt(@PrimaryKey(autoGenerate = true) val id: Long = 0, val ts: Long, val lat: Double, val lon: Double)
+          data class DayRow(val d: String, val c: Int)
+
+          @Dao interface D {
+              @Insert(onConflict = OnConflictStrategy.REPLACE) fun putProfile(p: Profile)
+              @Insert(onConflict = OnConflictStrategy.REPLACE) fun putIdent(i: Ident)
+              @Insert(onConflict = OnConflictStrategy.REPLACE) fun putDet(d: Detection)
+              @Insert(onConflict = OnConflictStrategy.REPLACE) fun putPt(t: TrackPt)
+              @Query("SELECT * FROM Profile") fun profiles(): List<Profile>
+              @Query("SELECT * FROM Profile WHERE id=:id") fun profile(id: String): Profile?
+              @Query("SELECT * FROM Ident") fun idents(): List<Ident>
+              @Query("SELECT * FROM Ident WHERE kid=:k") fun ident(k: String): Ident?
+              @Query("SELECT * FROM Ident WHERE profileId=:p") fun identsOf(p: String): List<Ident>
+              @Query("SELECT * FROM Detection ORDER BY ts DESC LIMIT :n") fun recent(n: Int): List<Detection>
+              @Query("SELECT * FROM Detection ORDER BY ts") fun dets(): List<Detection>
+              @Query("SELECT * FROM Detection WHERE profileId=:p ORDER BY ts") fun detsOf(p: String): List<Detection>
+              @Query("SELECT * FROM Detection WHERE date(ts/1000,'unixepoch','localtime')=:d ORDER BY ts") fun detsDay(d: String): List<Detection>
+              @Query("SELECT * FROM TrackPt ORDER BY ts") fun pts(): List<TrackPt>
+              @Query("SELECT * FROM TrackPt WHERE ts BETWEEN :a AND :b ORDER BY ts") fun ptsBetween(a: Long, b: Long): List<TrackPt>
+              @Query("SELECT COUNT(*) FROM Detection") fun nDet(): Int
+              @Query("SELECT COUNT(*) FROM TrackPt") fun nPts(): Int
+              @Query("UPDATE Profile SET name=:n WHERE id=:id") fun rename(id: String, n: String)
+              @Query("UPDATE Ident SET profileId=:np WHERE profileId=:op") fun moveIdents(op: String, np: String)
+              @Query("UPDATE Detection SET profileId=:np WHERE profileId=:op") fun moveDets(op: String, np: String)
+              @Query("UPDATE Ident SET profileId=:np WHERE kid=:k") fun setIdentProfile(k: String, np: String)
+              @Query("UPDATE Detection SET profileId=:np WHERE identKey=:k") fun setDetProfile(k: String, np: String)
+              @Query("DELETE FROM Profile WHERE id=:id") fun delProfile(id: String)
+              @Query("DELETE FROM Ident WHERE profileId=:p") fun delIdentP(p: String)
+              @Query("DELETE FROM Detection WHERE profileId=:p") fun delDetP(p: String)
+              @Query("SELECT date(ts/1000,'unixepoch','localtime') AS d, COUNT(*) AS c FROM Detection GROUP BY d ORDER BY d DESC") fun days(): List<DayRow>
+              @Query("DELETE FROM Detection WHERE date(ts/1000,'unixepoch','localtime')=:d") fun delDetDay(d: String)
+              @Query("DELETE FROM TrackPt WHERE date(ts/1000,'unixepoch','localtime')=:d") fun delPtDay(d: String)
+              @Query("DELETE FROM Detection") fun clearDet()
+              @Query("DELETE FROM TrackPt") fun clearPts()
+          }
+
+          @Database(entities = [Profile::class, Ident::class, Detection::class, TrackPt::class], version = 1, exportSchema = false)
+          abstract class AppDb : RoomDatabase() { abstract fun d(): D }
+
+          fun pr(c: Context): SharedPreferences = c.getSharedPreferences("s", 0)
+
+          object Store {
+              lateinit var d: D
+              private lateinit var ctx: Context
+              fun init(c: Context) {
+                  if (::d.isInitialized) return
+                  ctx = c.applicationContext
+                  d = Room.databaseBuilder(ctx, AppDb::class.java, "amispied.db").allowMainThreadQueries().build().d()
+              }
+              @Synchronized fun newColor(): Int {
+                  val p = pr(ctx); val n = p.getInt("cn", 0); p.edit().putInt("cn", n + 1).apply()
+                  return Color.HSVToColor(floatArrayOf((n * 137.508f) % 360f, 0.75f, 1f))
+              }
+              @Synchronized fun profileFor(k: String, type: String, label: String): String {
+                  val i = d.ident(k)
+                  if (i != null) { if (i.label != label) d.putIdent(i.copy(label = label)); return i.profileId }
+                  val id = UUID.randomUUID().toString()
+                  d.putProfile(Profile(id, label, newColor(), System.currentTimeMillis()))
+                  d.putIdent(Ident(k, type, label, id))
+                  return id
+              }
+          }
+
+          class St(val first: Long, val last: Long, val n: Int, val det: Long, val gaps: Int) { val span get() = last - first }
+          fun stats(l: List<Detection>): St? {
+              if (l.isEmpty()) return null
+              var det = 0L; var g = 0
+              for (i in 1 until l.size) { val x = l[i].ts - l[i - 1].ts; if (x <= 90000) det += x else g++ }
+              return St(l.first().ts, l.last().ts, l.size, det, g)
+          }
+          fun dur(ms: Long): String { val s = ms / 1000; return if (s < 60) "${s}s" else if (s < 3600) "${s / 60}m ${s % 60}s" else "${s / 3600}h ${(s % 3600) / 60}m" }
+          fun tm(t: Long): String = SimpleDateFormat("dd.MM HH:mm:ss", Locale.US).format(Date(t))
+
+          object Arch {
+              fun export(os: OutputStream) {
+                  val d = Store.d
+                  val j = JSONObject().put("v", 1)
+                  j.put("profiles", JSONArray().also { a -> d.profiles().forEach { a.put(JSONObject().put("id", it.id).put("name", it.name).put("color", it.color).put("created", it.created)) } })
+                  j.put("idents", JSONArray().also { a -> d.idents().forEach { a.put(JSONObject().put("kid", it.kid).put("type", it.type).put("label", it.label).put("pid", it.profileId)) } })
+                  j.put("dets", JSONArray().also { a -> d.dets().forEach { x -> a.put(JSONObject().put("k", x.identKey).put("p", x.profileId).put("ts", x.ts).put("rssi", x.rssi).put("lat", x.lat ?: JSONObject.NULL).put("lon", x.lon ?: JSONObject.NULL).put("x", x.extra)) } })
+                  j.put("pts", JSONArray().also { a -> d.pts().forEach { a.put(JSONObject().put("ts", it.ts).put("lat", it.lat).put("lon", it.lon)) } })
+                  ZipOutputStream(os).use { z -> z.putNextEntry(ZipEntry("data.json")); z.write(j.toString().toByteArray()); z.closeEntry() }
+              }
+              fun import(ins: InputStream) {
+                  val z = ZipInputStream(ins); var txt = ""
+                  while (true) { val e = z.nextEntry ?: break; if (e.name == "data.json") txt = z.readBytes().toString(Charsets.UTF_8) }
+                  if (txt.isEmpty()) error("Invalid .amsp file")
+                  val j = JSONObject(txt); val d = Store.d
+                  val a = j.getJSONArray("profiles"); for (i in 0 until a.length()) { val o = a.getJSONObject(i); d.putProfile(Profile(o.getString("id"), o.getString("name"), o.getInt("color"), o.getLong("created"))) }
+                  val b = j.getJSONArray("idents"); for (i in 0 until b.length()) { val o = b.getJSONObject(i); d.putIdent(Ident(o.getString("kid"), o.getString("type"), o.getString("label"), o.getString("pid"))) }
+                  val c = j.getJSONArray("dets"); for (i in 0 until c.length()) { val o = c.getJSONObject(i)
+                      d.putDet(Detection(0, o.getString("k"), o.getString("p"), o.getLong("ts"), o.getInt("rssi"), if (o.isNull("lat")) null else o.getDouble("lat"), if (o.isNull("lon")) null else o.getDouble("lon"), o.optString("x"))) }
+                  val e = j.getJSONArray("pts"); for (i in 0 until e.length()) { val o = e.getJSONObject(i); d.putPt(TrackPt(0, o.getLong("ts"), o.getDouble("lat"), o.getDouble("lon"))) }
+              }
+          }
+          EOF_2
+          mkdir -p app/src/main/java/com/amispied
+          cat > app/src/main/java/com/amispied/MainActivity.kt <<'EOF_3'
+          package com.amispied
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.*
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          class MainActivity : Activity() {
+              private val BG = 0xFF080D0A.toInt(); private val FG = 0xFF62F58C.toInt(); private val PN = 0xFF0F1712.toInt()
+              private val BD = 0xFF1E3A28.toInt(); private val DIM = 0xFF8FBF9F.toInt()
+              private lateinit var content: FrameLayout
+              private lateinit var tabs: List<TextView>
+              private var cur = 0
+              private val h = Handler(Looper.getMainLooper())
+              private var selected: String? = null
+
+              private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+              private fun bg(f: () -> Unit) { Thread(f).start() }
+              private fun ui(f: () -> Unit) { runOnUiThread(f) }
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              private fun box(fill: Int, stroke: Int) = GradientDrawable().apply { setColor(fill); setStroke(dp(1), stroke) }
+              private fun lp(w: Int, hh: Int, wt: Float = 0f, m: Int = 0) = LinearLayout.LayoutParams(w, hh, wt).apply { setMargins(dp(m), dp(m), dp(m), dp(m)) }
+              private fun tv(t: String, sz: Float = 13f, c: Int = FG, bold: Boolean = false) = TextView(this).apply {
+                  text = t; textSize = sz; setTextColor(c); setTypeface(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
+              }
+              private fun btn(t: String, f: () -> Unit) = TextView(this).apply {
+                  text = t; setTextColor(FG); setTypeface(Typeface.MONOSPACE); textSize = 12f; gravity = Gravity.CENTER
+                  setPadding(dp(12), dp(10), dp(12), dp(10)); background = box(PN, BD); setOnClickListener { f() }
+              }
+              private fun vbox() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
+              private fun rowOf(color: Int, vararg lines: String): LinearLayout {
+                  val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = box(PN, BD); setPadding(dp(10), dp(8), dp(10), dp(8)) }
+                  r.addView(tv("●", 18f, color).apply { setPadding(0, 0, dp(10), 0) })
+                  val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  lines.forEachIndexed { i, s -> c.addView(tv(s, if (i == 0) 14f else 11f, if (i == 0) FG else DIM, i == 0)) }
+                  r.addView(c); r.layoutParams = lp(-1, -2).apply { setMargins(0, 0, 0, dp(6)) }
+                  return r
+              }
+              private fun confirm(msg: String, f: () -> Unit) {
+                  AlertDialog.Builder(this).setMessage(msg).setPositiveButton("YES") { _, _ -> f() }.setNegativeButton("NO", null).show()
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  Store.init(this)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
+                  content = FrameLayout(this)
+                  root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+                  val bar = LinearLayout(this)
+                  tabs = listOf("SCAN", "MAP", "DEVICES", "HISTORY", "SET").mapIndexed { i, n ->
+                      tv(n, 11f).apply { gravity = Gravity.CENTER; setPadding(0, dp(14), 0, dp(14)); setOnClickListener { show(i) } }.also { bar.addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+                  }
+                  root.addView(bar)
+                  setContentView(root)
+                  window.statusBarColor = BG; window.navigationBarColor = BG
+                  perms()
+                  show(0)
+              }
+
+              private fun need(): List<String> {
+                  val l = arrayListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                  if (Build.VERSION.SDK_INT >= 31) l += Manifest.permission.BLUETOOTH_SCAN
+                  if (Build.VERSION.SDK_INT >= 33) l += Manifest.permission.POST_NOTIFICATIONS
+                  return l
+              }
+              private fun missing() = need().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+              private fun perms() { val m = missing(); if (m.isNotEmpty()) requestPermissions(m.toTypedArray(), 9) }
+
+              private fun show(i: Int) {
+                  cur = i; h.removeCallbacksAndMessages(null); content.removeAllViews()
+                  tabs.forEachIndexed { k, t -> t.background = if (k == i) box(BD, FG) else null }
+                  when (i) { 0 -> scanner(); 1 -> mapScreen(); 2 -> devices(); 3 -> history(); else -> settings() }
+              }
+              private fun scroll(v: View) { content.addView(ScrollView(this).apply { addView(v) }) }
+
+              // ---------- SCANNER ----------
+              private fun scanner() {
+                  val col = vbox(); scroll(col)
+                  val st = tv("", 12f, DIM); val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val row = LinearLayout(this)
+                  lateinit var b1: TextView; lateinit var b2: TextView
+                  b1 = btn("START") {
+                      if (ScanService.running) stopService(Intent(this, ScanService::class.java))
+                      else if (missing().isNotEmpty()) perms()
+                      else startForegroundService(Intent(this, ScanService::class.java))
+                      h.postDelayed({ if (cur == 0) show(0) }, 400)
+                  }
+                  b2 = btn("PAUSE GPS") { ScanService.paused = !ScanService.paused; b2.text = if (ScanService.paused) "RESUME GPS" else "PAUSE GPS" }
+                  row.addView(b1, lp(0, -2, 1f, 3)); row.addView(b2, lp(0, -2, 1f, 3))
+                  col.addView(tv("SCANNER", 14f, FG, true)); col.addView(row); col.addView(st); col.addView(list)
+                  val upd = object : Runnable {
+                      override fun run() {
+                          b1.text = if (ScanService.running) "STOP" else "START"
+                          b2.text = if (ScanService.paused) "RESUME GPS" else "PAUSE GPS"
+                          bg {
+                              val pm = Store.d.profiles().associateBy { it.id }
+                              val rec = Store.d.recent(250).distinctBy { it.identKey }.take(60)
+                              val im = Store.d.idents().associateBy { it.kid }
+                              val nd = Store.d.nDet(); val np = Store.d.nPts()
+                              ui {
+                                  st.text = "${if (ScanService.running) "RUNNING" else "STOPPED"} | detections $nd | route pts $np"
+                                  list.removeAllViews()
+                                  rec.forEach { d ->
+                                      val p = pm[d.profileId]; val i = im[d.identKey]
+                                      list.addView(rowOf(p?.color ?: FG, p?.name ?: d.identKey,
+                                          "${i?.type ?: ""} ${d.extra} | ${d.rssi} dBm | ${tm(d.ts)} | ${if (d.lat != null) "GPS" else "no location"}").apply { setOnClickListener { profileDialog(d.profileId) } })
+                                  }
+                              }
+                          }
+                          h.postDelayed(this, 2000)
+                      }
+                  }
+                  upd.run()
+              }
+
+              // ---------- MAP ----------
+              private fun mapScreen() {
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val mv = MapView(this) { id -> selected = id; profileDialog(id) }
+                  col.addView(btn("SHOW ON GOOGLE MAPS") { selected?.let { gmaps(it) } ?: toast("Tap a marker pair first") }, lp(-1, -2, 0f, 6))
+                  col.addView(tv("Markers = YOUR position when signal was detected (S=first, E=last). Pinch/drag to navigate.", 10f, DIM).apply { setPadding(dp(8), 0, dp(8), dp(4)) })
+                  col.addView(mv, LinearLayout.LayoutParams(-1, 0, 1f))
+                  content.addView(col)
+                  bg {
+                      val minD = pr(this).getInt("mind", 40) * 1000L
+                      val dets = Store.d.dets().groupBy { it.profileId }; val ps = Store.d.profiles().associateBy { it.id }
+                      val out = ArrayList<MP>()
+                      for ((pid, l) in dets) {
+                          val p = ps[pid] ?: continue
+                          val s = stats(l) ?: continue
+                          if (s.det < minD) continue
+                          val g = l.filter { it.lat != null }
+                          if (g.isEmpty()) continue
+                          out.add(MP(pid, p.name, p.color, g.first(), g.last(), Store.d.ptsBetween(g.first().ts, g.last().ts)))
+                      }
+                      val all = Store.d.pts()
+                      ui { mv.set(out, all) }
+                  }
+              }
+
+              private fun gmaps(pid: String) {
+                  bg {
+                      val g = Store.d.detsOf(pid).filter { it.lat != null }
+                      val name = Store.d.profile(pid)?.name ?: "device"
+                      ui {
+                          if (g.isEmpty()) { toast("Location unavailable"); return@ui }
+                          val d = g.first()
+                          val u = Uri.parse("geo:${d.lat},${d.lon}?q=${d.lat},${d.lon}(${Uri.encode(name)})")
+                          try { startActivity(Intent(Intent.ACTION_VIEW, u).setPackage("com.google.android.apps.maps")) }
+                          catch (e: Exception) { try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (e2: Exception) { toast("No maps app") } }
+                      }
+                  }
+              }
+
+              // ---------- DEVICES ----------
+              private fun devices() {
+                  val list = vbox(); scroll(list)
+                  list.addView(tv("DEVICE PROFILES", 14f, FG, true))
+                  bg {
+                      val minD = pr(this).getInt("mind", 40) * 1000L
+                      val dm = Store.d.dets().groupBy { it.profileId }; val im = Store.d.idents().groupBy { it.profileId }
+                      val rows = Store.d.profiles().map { p -> Triple(p, stats(dm[p.id] ?: emptyList()), im[p.id] ?: emptyList()) }
+                          .sortedByDescending { it.second?.last ?: 0L }
+                      ui {
+                          rows.forEach { (p, s, ids) ->
+                              val l = arrayListOf(p.name, ids.map { it.type }.distinct().joinToString(" + ") + " | ${ids.size} id: " + ids.joinToString(", ") { it.label.take(18) })
+                              if (s != null) {
+                                  l += "First ${tm(s.first)}  Last ${tm(s.last)}"
+                                  l += "Span ${dur(s.span)}  Detected ${dur(s.det)}  Obs ${s.n}  Gaps ${s.gaps}" + (if (s.det < minD) "  [BRIEF]" else "")
+                              } else l += "no detections"
+                              list.addView(rowOf(p.color, *l.toTypedArray()).apply { setOnClickListener { profileDialog(p.id) } })
+                          }
+                      }
+                  }
+              }
+
+              private fun profileDialog(id: String) {
+                  bg {
+                      val p = Store.d.profile(id) ?: return@bg
+                      val ids = Store.d.identsOf(id); val l = Store.d.detsOf(id); val s = stats(l)
+                      val minD = pr(this).getInt("mind", 40)
+                      val sb = StringBuilder("IDENTIFIERS\n")
+                      ids.forEach { sb.append(" • ${it.type}: ${it.label}\n   ${it.kid}\n") }
+                      if (s != null) {
+                          sb.append("\nFirst seen: ${tm(s.first)}\nLast seen:  ${tm(s.last)}\nSpan: ${dur(s.span)}\nDetected: ${dur(s.det)}\nObservations: ${s.n}  Gaps: ${s.gaps}\n")
+                          sb.append("Min duration ${minD}s: ${if (s.det >= minD * 1000L) "met" else "not met"}\n")
+                      }
+                      val g = l.filter { it.lat != null }
+                      fun pos(d: Detection?) = if (d == null) "location unavailable" else "%.5f, %.5f".format(d.lat!!, d.lon!!)
+                      sb.append("\nSTART (your position): ${pos(g.firstOrNull())}\nEND (your position): ${pos(g.lastOrNull())}\n")
+                      sb.append("\nRSSI (last 12): " + l.takeLast(12).joinToString(" ") { it.rssi.toString() } + "\n\nID: ${p.id}")
+                      ui {
+                          AlertDialog.Builder(this).setTitle(p.name).setMessage(sb.toString())
+                              .setPositiveButton("RENAME") { _, _ -> rename(p) }
+                              .setNeutralButton("MORE") { _, _ -> more(p, ids) }
+                              .setNegativeButton("CLOSE", null).show()
+                      }
+                  }
+              }
+
+              private fun rename(p: Profile) {
+                  val e = EditText(this).apply { setText(p.name); setSingleLine() }
+                  AlertDialog.Builder(this).setTitle("Rename").setView(e).setPositiveButton("SAVE") { _, _ ->
+                      val n = e.text.toString().trim()
+                      if (n.isNotEmpty()) bg { Store.d.rename(p.id, n); ui { show(cur) } }
+                  }.setNegativeButton("CANCEL", null).show()
+              }
+
+              private fun more(p: Profile, ids: List<Ident>) {
+                  val items = arrayOf("Link / merge another profile into this one", "Unlink an identifier into a new profile", "SHOW ON GOOGLE MAPS", "Delete profile and its detections")
+                  AlertDialog.Builder(this).setTitle(p.name).setItems(items) { _, w ->
+                      when (w) {
+                          0 -> bg {
+                              val others = Store.d.profiles().filter { it.id != p.id }
+                              ui {
+                                  if (others.isEmpty()) { toast("No other profiles"); return@ui }
+                                  AlertDialog.Builder(this).setTitle("Merge into ${p.name}").setItems(others.map { it.name }.toTypedArray()) { _, k ->
+                                      val o = others[k]
+                                      confirm("Link all identifiers of '${o.name}' to '${p.name}'?") {
+                                          bg { Store.d.moveIdents(o.id, p.id); Store.d.moveDets(o.id, p.id); Store.d.delProfile(o.id); ui { show(cur) } }
+                                      }
+                                  }.show()
+                              }
+                          }
+                          1 -> {
+                              if (ids.size < 2) { toast("Profile has only one identifier"); return@setItems }
+                              AlertDialog.Builder(this).setTitle("Unlink which?").setItems(ids.map { "${it.type}: ${it.label}" }.toTypedArray()) { _, k ->
+                                  val i = ids[k]
+                                  bg {
+                                      val np = UUID.randomUUID().toString()
+                                      Store.d.putProfile(Profile(np, i.label, Store.newColor(), System.currentTimeMillis()))
+                                      Store.d.setIdentProfile(i.kid, np); Store.d.setDetProfile(i.kid, np)
+                                      ui { show(cur) }
+                                  }
+                              }.show()
+                          }
+                          2 -> gmaps(p.id)
+                          else -> confirm("Delete '${p.name}' and all its detections?") {
+                              bg { Store.d.delDetP(p.id); Store.d.delIdentP(p.id); Store.d.delProfile(p.id); ui { show(cur) } }
+                          }
+                      }
+                  }.show()
+              }
+
+              // ---------- HISTORY ----------
+              private fun history() {
+                  val list = vbox(); scroll(list)
+                  list.addView(tv("HISTORY", 14f, FG, true))
+                  val r = LinearLayout(this)
+                  r.addView(btn("EXPORT .amsp") { doExport() }, lp(0, -2, 1f, 3)); r.addView(btn("IMPORT .amsp") { doImport() }, lp(0, -2, 1f, 3))
+                  list.addView(r)
+                  list.addView(btn("DELETE ALL DETECTIONS + ROUTES") {
+                      confirm("Delete all detections and GPS routes?") { bg { Store.d.clearDet(); Store.d.clearPts(); ui { show(cur) } } }
+                  }, lp(-1, -2, 0f, 3))
+                  bg {
+                      val days = Store.d.days()
+                      ui { days.forEach { d -> list.addView(rowOf(FG, d.d, "${d.c} detections").apply { setOnClickListener { dayDialog(d.d) } }) } }
+                  }
+              }
+
+              private fun dayDialog(day: String) {
+                  bg {
+                      val pm = Store.d.profiles().associateBy { it.id }
+                      val sb = StringBuilder()
+                      val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+                      Store.d.detsDay(day).groupBy { it.profileId }.forEach { (pid, l) ->
+                          sb.append("${pm[pid]?.name ?: pid}\n  ${l.size} obs, ${fmt.format(Date(l.first().ts))} - ${fmt.format(Date(l.last().ts))}\n")
+                      }
+                      ui {
+                          AlertDialog.Builder(this).setTitle(day).setMessage(sb.toString())
+                              .setPositiveButton("CLOSE", null)
+                              .setNegativeButton("DELETE DAY") { _, _ -> confirm("Delete $day?") { bg { Store.d.delDetDay(day); Store.d.delPtDay(day); ui { show(cur) } } } }.show()
+                      }
+                  }
+              }
+
+              private fun doExport() {
+                  startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                      .putExtra(Intent.EXTRA_TITLE, "amispied_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}.amsp"), 1)
+              }
+              private fun doImport() {
+                  startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 2)
+              }
+              @Deprecated("x")
+              override fun onActivityResult(rc: Int, res: Int, d: Intent?) {
+                  super.onActivityResult(rc, res, d)
+                  val u = d?.data ?: return
+                  if (res != RESULT_OK) return
+                  bg {
+                      try {
+                          if (rc == 1) contentResolver.openOutputStream(u)!!.use { Arch.export(it) } else contentResolver.openInputStream(u)!!.use { Arch.import(it) }
+                          ui { toast(if (rc == 1) "Exported" else "Imported"); show(cur) }
+                      } catch (e: Exception) { ui { toast("Failed: ${e.message}") } }
+                  }
+              }
+
+              // ---------- SETTINGS ----------
+              private class W(val f: (String) -> Unit) : TextWatcher {
+                  override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                  override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                  override fun afterTextChanged(s: Editable?) { f(s.toString()) }
+              }
+              private fun settings() {
+                  val pf = pr(this); val col = vbox(); scroll(col)
+                  col.addView(tv("SETTINGS", 14f, FG, true))
+                  fun sw(label: String, key: String, def: Boolean = true) = Switch(this).apply {
+                      text = label; setTextColor(FG); setTypeface(Typeface.MONOSPACE); setPadding(0, dp(8), 0, dp(8))
+                      isChecked = pf.getBoolean(key, def); setOnCheckedChangeListener { _, v -> pf.edit().putBoolean(key, v).apply() }
+                  }
+                  fun num(label: String, key: String, def: Int): View = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                      addView(tv(label, 12f), LinearLayout.LayoutParams(0, -2, 1f))
+                      addView(EditText(context).apply {
+                          setText(pf.getInt(key, def).toString()); inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(FG); minEms = 4
+                          addTextChangedListener(W { s -> s.toIntOrNull()?.let { pf.edit().putInt(key, it).apply() } })
+                      })
+                  }
+                  col.addView(sw("Bluetooth scanning", "bt")); col.addView(sw("Wi-Fi scanning", "wifi"))
+                  col.addView(sw("GPS recording", "gps")); col.addView(sw("Notifications", "notif"))
+                  col.addView(sw("Notification sound", "snd")); col.addView(sw("Notification vibration", "vib"))
+                  col.addView(num("Min detection duration (s)", "mind", 40))
+                  col.addView(num("Notification threshold (min)", "nthr", 10))
+                  col.addView(tv("Scan/GPS switches apply after restarting scanning.\nNotification sound/vibration apply to new alerts.", 10f, DIM))
+                  col.addView(tv("\nDATA (local only)", 13f, FG, true))
+                  val r = LinearLayout(this)
+                  r.addView(btn("EXPORT .amsp") { doExport() }, lp(0, -2, 1f, 3)); r.addView(btn("IMPORT .amsp") { doImport() }, lp(0, -2, 1f, 3))
+                  col.addView(r)
+                  col.addView(btn("DELETE ALL DETECTIONS + ROUTES") {
+                      confirm("Delete all detections and GPS routes?") { bg { Store.d.clearDet(); Store.d.clearPts(); ui { toast("Deleted") } } }
+                  }, lp(-1, -2, 0f, 3))
+                  col.addView(tv("\nNo internet permission. No cloud, accounts or telemetry. Wi-Fi/BLE identifiers may be randomized by devices.", 10f, DIM))
+              }
+          }
+          EOF_3
+          mkdir -p app/src/main/java/com/amispied
+          cat > app/src/main/java/com/amispied/MapView.kt <<'EOF_4'
+          package com.amispied
+
+          import android.content.Context
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.view.View
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.max
+          import kotlin.math.min
+
+          class MP(val id: String, val name: String, val color: Int, val s: Detection, val e: Detection, val route: List<TrackPt>)
+
+          /** Offline canvas map: draws user's GPS route + per-profile START/END pairs. No tiles. */
+          class MapView(c: Context, val onTap: (String) -> Unit) : View(c) {
+              private var ps = listOf<MP>(); private var all = listOf<TrackPt>()
+              private var zoom = 1f; private var px = 0f; private var py = 0f
+              private var lat0 = 0.0; private var cx = 0.0; private var cy = 0.0; private var bw = 1.0; private var bh = 1.0; private var ok = false
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+              private val sg = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                  override fun onScale(d: ScaleGestureDetector): Boolean { zoom = (zoom * d.scaleFactor).coerceIn(0.3f, 300f); invalidate(); return true }
+              })
+              private var lx = 0f; private var ly = 0f; private var moved = 0f
+
+              fun set(a: List<MP>, r: List<TrackPt>) { ps = a; all = r; bounds(); invalidate() }
+
+              private fun bounds() {
+                  val la = ArrayList<Double>(); val lo = ArrayList<Double>()
+                  ps.forEach { m -> la += m.s.lat!!; lo += m.s.lon!!; la += m.e.lat!!; lo += m.e.lon!!; m.route.forEach { la += it.lat; lo += it.lon } }
+                  if (la.isEmpty()) { ok = false; return }
+                  lat0 = (la.min() + la.max()) / 2
+                  val k = cos(Math.toRadians(lat0))
+                  val x0 = lo.min() * k; val x1 = lo.max() * k
+                  cx = (x0 + x1) / 2; cy = -(la.min() + la.max()) / 2
+                  bw = max(x1 - x0, 1e-5); bh = max(la.max() - la.min(), 1e-5); ok = true
+              }
+              private fun base() = min(width / bw, height / bh) * 0.8
+              private fun sx(lon: Double) = ((lon * cos(Math.toRadians(lat0)) - cx) * base() * zoom + width / 2 + px).toFloat()
+              private fun sy(lat: Double) = ((-lat - cy) * base() * zoom + height / 2 + py).toFloat()
+
+              override fun onDraw(cv: Canvas) {
+                  cv.drawColor(0xFF080D0A.toInt())
+                  p.style = Paint.Style.STROKE; p.strokeWidth = 1f; p.color = 0xFF121F17.toInt()
+                  var g = 0f; while (g < width) { cv.drawLine(g, 0f, g, height.toFloat(), p); g += 80f }
+                  g = 0f; while (g < height) { cv.drawLine(0f, g, width.toFloat(), g, p); g += 80f }
+                  if (!ok) {
+                      p.style = Paint.Style.FILL; p.color = 0xFF62F58C.toInt(); p.textSize = 34f; p.textAlign = Paint.Align.CENTER
+                      cv.drawText("LOCATION UNAVAILABLE", width / 2f, height / 2f, p)
+                      p.textSize = 24f; cv.drawText("no geo-tagged detections above min duration", width / 2f, height / 2f + 40f, p)
+                      return
+                  }
+                  // user's full route (faint)
+                  val path = Path(); var prev = 0L
+                  for (t in all) { if (t.ts - prev > 15000) path.moveTo(sx(t.lon), sy(t.lat)) else path.lineTo(sx(t.lon), sy(t.lat)); prev = t.ts }
+                  p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = 0xFF1E3A28.toInt(); cv.drawPath(path, p)
+                  for (m in ps) {
+                      p.style = Paint.Style.STROKE; p.strokeWidth = 6f; p.color = m.color; p.strokeCap = Paint.Cap.ROUND
+                      if (m.route.size >= 2) {
+                          val rp = Path(); m.route.forEachIndexed { i, t -> if (i == 0) rp.moveTo(sx(t.lon), sy(t.lat)) else rp.lineTo(sx(t.lon), sy(t.lat)) }
+                          cv.drawPath(rp, p)
+                      } else cv.drawLine(sx(m.s.lon!!), sy(m.s.lat!!), sx(m.e.lon!!), sy(m.e.lat!!), p)
+                  }
+                  for (m in ps) { marker(cv, m, m.s, "S", true); marker(cv, m, m.e, "E", false) }
+              }
+
+              private fun marker(cv: Canvas, m: MP, d: Detection, ch: String, start: Boolean) {
+                  val x = sx(d.lon!!); val y = sy(d.lat!!)
+                  p.style = Paint.Style.FILL; p.color = m.color
+                  if (start) cv.drawCircle(x, y, 16f, p) else cv.drawRect(x - 15f, y - 15f, x + 15f, y + 15f, p)
+                  p.color = 0xFF080D0A.toInt(); p.textSize = 20f; p.textAlign = Paint.Align.CENTER; p.isFakeBoldText = true
+                  cv.drawText(ch, x, y + 7f, p); p.isFakeBoldText = false
+                  if (start) { p.color = m.color; p.textSize = 22f; cv.drawText(m.name.take(14), x, y - 24f, p) }
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  sg.onTouchEvent(e)
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> { lx = e.x; ly = e.y; moved = 0f }
+                      MotionEvent.ACTION_MOVE -> {
+                          if (!sg.isInProgress && e.pointerCount == 1) { px += e.x - lx; py += e.y - ly; moved += abs(e.x - lx) + abs(e.y - ly); invalidate() }
+                          lx = e.x; ly = e.y
+                      }
+                      MotionEvent.ACTION_UP -> if (moved < 20f) tap(e.x, e.y)
+                  }
+                  return true
+              }
+
+              private fun tap(x: Float, y: Float) {
+                  if (!ok) return
+                  var best: String? = null; var bd = 60f
+                  for (m in ps) for (d in listOf(m.s, m.e)) {
+                      val dd = abs(sx(d.lon!!) - x) + abs(sy(d.lat!!) - y)
+                      if (dd < bd) { bd = dd; best = m.id }
+                  }
+                  best?.let(onTap)
+              }
+          }
+          EOF_4
+          mkdir -p app/src/main/java/com/amispied
+          cat > app/src/main/java/com/amispied/ScanService.kt <<'EOF_5'
+          package com.amispied
+
+          import android.annotation.SuppressLint
+          import android.app.*
+          import android.bluetooth.BluetoothManager
+          import android.bluetooth.le.*
+          import android.content.*
+          import android.content.pm.ServiceInfo
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.net.wifi.WifiManager
+          import android.os.*
+          import java.util.concurrent.Executors
+
+          class ScanService : Service() {
+              companion object { @Volatile var running = false; @Volatile var paused = false }
+              private val h = Handler(Looper.getMainLooper())
+              private val ex = Executors.newSingleThreadExecutor()
+              private val last = HashMap<String, Long>()
+              private val notified = HashSet<String>()
+              @Volatile private var loc: Location? = null
+              private var lastPt = 0L
+              private var wm: WifiManager? = null
+              private var lm: LocationManager? = null
+              private var scanner: BluetoothLeScanner? = null
+              private var wifiOn = false
+              private lateinit var pf: SharedPreferences
+
+              override fun onBind(i: Intent?): IBinder? = null
+              override fun onCreate() { super.onCreate(); Store.init(this); pf = pr(this) }
+
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+                  if (running) return START_STICKY
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("svc", "Scanning", NotificationManager.IMPORTANCE_LOW))
+                  val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val n = Notification.Builder(this, "svc").setContentTitle("AMISPIED").setContentText("Scanning")
+                      .setSmallIcon(android.R.drawable.ic_menu_mylocation).setContentIntent(pi).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                  running = true; paused = false
+                  startAll()
+                  return START_STICKY
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun startAll() {
+                  if (pf.getBoolean("bt", true)) try {
+                      scanner = getSystemService(BluetoothManager::class.java).adapter?.bluetoothLeScanner
+                      scanner?.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build(), bleCb)
+                  } catch (e: Exception) {}
+                  if (pf.getBoolean("wifi", true)) {
+                      wm = applicationContext.getSystemService(WifiManager::class.java)
+                      registerReceiver(wifiRx, IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)); wifiOn = true
+                  }
+                  if (pf.getBoolean("gps", true)) {
+                      lm = getSystemService(LocationManager::class.java)
+                      try { lm?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 0f, locL) } catch (e: Exception) {}
+                  }
+                  h.post(tick)
+              }
+
+              private fun rec(k: String, type: String, label: String, rssi: Int, extra: String) {
+                  val now = System.currentTimeMillis()
+                  if (now - (last[k] ?: 0L) < 5000) return
+                  last[k] = now
+                  val l = loc?.takeIf { now - it.time < 20000 }
+                  ex.execute {
+                      try {
+                          val p = Store.profileFor(k, type, label)
+                          Store.d.putDet(Detection(identKey = k, profileId = p, ts = now, rssi = rssi, lat = l?.latitude, lon = l?.longitude, extra = extra))
+                      } catch (e: Exception) {}
+                  }
+              }
+
+              private val bleCb = object : ScanCallback() {
+                  override fun onScanResult(t: Int, r: ScanResult) {
+                      val a = r.device.address
+                      rec("BLE:$a", "Bluetooth LE", r.scanRecord?.deviceName ?: a, r.rssi, "")
+                  }
+              }
+
+              private val wifiRx = object : BroadcastReceiver() {
+                  @SuppressLint("MissingPermission")
+                  override fun onReceive(c: Context, i: Intent) {
+                      try {
+                          for (r in wm!!.scanResults) {
+                              val b = r.BSSID ?: continue
+                              @Suppress("DEPRECATION") val ss = r.SSID
+                              rec("WIFI:$b", "Wi-Fi AP", if (ss.isNullOrEmpty()) "(hidden) $b" else ss, r.level, "${r.frequency} MHz")
+                          }
+                      } catch (e: Exception) {}
+                  }
+              }
+
+              private val locL = object : LocationListener {
+                  override fun onLocationChanged(l: Location) {
+                      loc = l
+                      val now = System.currentTimeMillis()
+                      if (!paused && now - lastPt >= 2000) { lastPt = now; ex.execute { try { Store.d.putPt(TrackPt(ts = now, lat = l.latitude, lon = l.longitude)) } catch (e: Exception) {} } }
+                  }
+                  @Deprecated("x") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+                  override fun onProviderEnabled(p: String) {}
+                  override fun onProviderDisabled(p: String) {}
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      try { @Suppress("DEPRECATION") if (wifiOn) wm?.startScan() } catch (e: Exception) {}
+                      ex.execute { try { notifyCheck() } catch (e: Exception) {} }
+                      h.postDelayed(this, 30000)
+                  }
+              }
+
+              private fun notifyCheck() {
+                  if (!pf.getBoolean("notif", true)) return
+                  val now = System.currentTimeMillis(); val thr = pf.getInt("nthr", 10) * 60000L
+                  val active = Store.d.recent(300).filter { now - it.ts < 120000 }.map { it.profileId }.toSet()
+                  for (p in active) {
+                      if (p in notified) continue
+                      val s = stats(Store.d.detsOf(p)) ?: continue
+                      if (s.det >= thr) { notified.add(p); post(Store.d.profile(p)?.name ?: "Device", s) }
+                  }
+              }
+
+              private fun post(name: String, s: St) {
+                  val snd = pf.getBoolean("snd", true); val vib = pf.getBoolean("vib", true); val cid = "det$snd$vib"
+                  val nm = getSystemService(NotificationManager::class.java)
+                  val ch = NotificationChannel(cid, "Detections", NotificationManager.IMPORTANCE_DEFAULT)
+                  if (!snd) ch.setSound(null, null)
+                  ch.enableVibration(vib)
+                  nm.createNotificationChannel(ch)
+                  nm.notify(name.hashCode(), Notification.Builder(this, cid).setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                      .setContentTitle("Repeated detection observed")
+                      .setContentText("$name - detected ${dur(s.det)}, ${s.n} observations").setAutoCancel(true).build())
+              }
+
+              @SuppressLint("MissingPermission")
+              override fun onDestroy() {
+                  h.removeCallbacksAndMessages(null)
+                  try { scanner?.stopScan(bleCb) } catch (e: Exception) {}
+                  try { if (wifiOn) unregisterReceiver(wifiRx) } catch (e: Exception) {}
+                  try { lm?.removeUpdates(locL) } catch (e: Exception) {}
+                  running = false
+                  super.onDestroy()
+              }
+          }
+          EOF_5
+          cat > build.gradle.kts <<'EOF_6'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("com.google.devtools.ksp") version "2.0.20-1.0.25" apply false
+          }
+          EOF_6
+          cat > gradle.properties <<'EOF_7'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_7
+          mkdir -p gradle/wrapper
+          cat > gradle/wrapper/gradle-wrapper.properties <<'EOF_8'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF_8
+          cat > settings.gradle.kts <<'EOF_9'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AMISPIED"
+          include(":app")
+          EOF_9
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: AMISPIED-apk, path: app/build/outputs/apk/debug/app-debug.apk }
